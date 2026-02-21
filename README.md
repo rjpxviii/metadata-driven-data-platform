@@ -156,4 +156,4 @@ See [`docs/architecture.md`](docs/architecture.md) for detailed rationale on:
 
 ## License
 
-MIT
+CC BY-NC 4.0
