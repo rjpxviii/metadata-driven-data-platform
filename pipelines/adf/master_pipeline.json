@@ -1,0 +1,280 @@
+{
+  "name": "PL-Source-Master",
+  "properties": {
+    "description": "Master orchestrator pipeline. Coordinates: run check -> start log -> ingestion -> ODS merge -> CDM transform -> data quality -> end log.",
+    "activities": [
+      {
+        "name": "Run Pipeline Check",
+        "type": "Lookup",
+        "dependsOn": [],
+        "policy": {
+          "timeout": "7.00:00:00",
+          "retry": 0,
+          "retryIntervalInSeconds": 30
+        },
+        "typeProperties": {
+          "source": {
+            "type": "AzureSqlSource",
+            "sqlReaderStoredProcedureName": "[dbo].[uspRunAdfPipeline]",
+            "storedProcedureParameters": {
+              "PipelineName": {
+                "type": "String",
+                "value": {
+                  "value": "@pipeline().parameters.SourceName",
+                  "type": "Expression"
+                }
+              }
+            }
+          },
+          "dataset": {
+            "referenceName": "DS_SQL_Metadata",
+            "type": "DatasetReference"
+          }
+        }
+      },
+      {
+        "name": "Run Source Pipeline",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "Run Pipeline Check",
+            "dependencyConditions": ["Succeeded"]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@equals(activity('Run Pipeline Check').output.firstRow.RunPipeline, 1)",
+            "type": "Expression"
+          },
+          "ifTrueActivities": [
+            {
+              "name": "Log Pipeline Start",
+              "type": "SqlServerStoredProcedure",
+              "dependsOn": [],
+              "typeProperties": {
+                "storedProcedureName": "[dbo].[uspDataSourceStartLoadLog]",
+                "storedProcedureParameters": {
+                  "DataSource": {
+                    "value": "@pipeline().parameters.SourceName",
+                    "type": "String"
+                  },
+                  "DataSchema": {
+                    "value": "@pipeline().parameters.SourceName",
+                    "type": "String"
+                  },
+                  "RunBatchId": {
+                    "value": "@pipeline().RunId",
+                    "type": "String"
+                  }
+                }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_SQL_Metadata",
+                "type": "LinkedServiceReference"
+              }
+            },
+            {
+              "name": "Get ETL Config",
+              "type": "Lookup",
+              "dependsOn": [
+                {
+                  "activity": "Log Pipeline Start",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "source": {
+                  "type": "AzureSqlSource",
+                  "sqlReaderStoredProcedureName": "[dbo].[uspGetEtlDataRun]",
+                  "storedProcedureParameters": {
+                    "Source": {
+                      "value": "@pipeline().parameters.SourceName",
+                      "type": "String"
+                    }
+                  }
+                },
+                "dataset": {
+                  "referenceName": "DS_SQL_Metadata",
+                  "type": "DatasetReference"
+                },
+                "firstRowOnly": false
+              }
+            },
+            {
+              "name": "ODS ETL Merge",
+              "type": "DatabricksNotebook",
+              "dependsOn": [
+                {
+                  "activity": "Get ETL Config",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "notebookPath": "/notebooks/etl_merge_master",
+                "baseParameters": {
+                  "RunBatchId": {
+                    "value": "@pipeline().RunId",
+                    "type": "Expression"
+                  },
+                  "Source": {
+                    "value": "@pipeline().parameters.SourceName",
+                    "type": "Expression"
+                  },
+                  "SP_Output": {
+                    "value": "@string(activity('Get ETL Config').output.value)",
+                    "type": "Expression"
+                  },
+                  "ThreadCount": {
+                    "value": "@pipeline().parameters.ThreadCount",
+                    "type": "Expression"
+                  },
+                  "Retries": "0"
+                }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_Databricks",
+                "type": "LinkedServiceReference"
+              }
+            },
+            {
+              "name": "DQ Evaluation - ODS",
+              "type": "ExecutePipeline",
+              "dependsOn": [
+                {
+                  "activity": "ODS ETL Merge",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "pipeline": {
+                  "referenceName": "PL-DQ-Master",
+                  "type": "PipelineReference"
+                },
+                "parameters": {
+                  "source": "@pipeline().parameters.SourceName",
+                  "data_layer": "ods",
+                  "schedule": "daily",
+                  "rule_type": "Engineering"
+                }
+              }
+            },
+            {
+              "name": "CDM Transform",
+              "type": "DatabricksNotebook",
+              "dependsOn": [
+                {
+                  "activity": "DQ Evaluation - ODS",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "notebookPath": "/notebooks/s2t_transform",
+                "baseParameters": {
+                  "Source": {
+                    "value": "@pipeline().parameters.SourceName",
+                    "type": "Expression"
+                  }
+                }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_Databricks",
+                "type": "LinkedServiceReference"
+              }
+            },
+            {
+              "name": "DQ Evaluation - CDM",
+              "type": "ExecutePipeline",
+              "dependsOn": [
+                {
+                  "activity": "CDM Transform",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "pipeline": {
+                  "referenceName": "PL-DQ-Master",
+                  "type": "PipelineReference"
+                },
+                "parameters": {
+                  "source": "@pipeline().parameters.SourceName",
+                  "data_layer": "cdm",
+                  "schedule": "daily",
+                  "rule_type": "Engineering"
+                }
+              }
+            },
+            {
+              "name": "Log Pipeline Complete",
+              "type": "SqlServerStoredProcedure",
+              "dependsOn": [
+                {
+                  "activity": "DQ Evaluation - CDM",
+                  "dependencyConditions": ["Succeeded"]
+                }
+              ],
+              "typeProperties": {
+                "storedProcedureName": "[dbo].[uspDataSourceEndLoadLog]",
+                "storedProcedureParameters": {
+                  "DataSource": {
+                    "value": "@pipeline().parameters.SourceName",
+                    "type": "String"
+                  },
+                  "DataSchema": {
+                    "value": "@pipeline().parameters.SourceName",
+                    "type": "String"
+                  },
+                  "Status": "Completed"
+                }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_SQL_Metadata",
+                "type": "LinkedServiceReference"
+              }
+            },
+            {
+              "name": "Log Pipeline Failed",
+              "type": "SqlServerStoredProcedure",
+              "dependsOn": [
+                {
+                  "activity": "ODS ETL Merge",
+                  "dependencyConditions": ["Failed"]
+                }
+              ],
+              "typeProperties": {
+                "storedProcedureName": "[dbo].[uspDataSourceEndLoadLog]",
+                "storedProcedureParameters": {
+                  "DataSource": {
+                    "value": "@pipeline().parameters.SourceName",
+                    "type": "String"
+                  },
+                  "DataSchema": {
+                    "value": "@pipeline().parameters.SourceName",
+                    "type": "String"
+                  },
+                  "Status": "Failed",
+                  "ErrorMessage": {
+                    "value": "@activity('ODS ETL Merge').output.runError",
+                    "type": "Expression"
+                  }
+                }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_SQL_Metadata",
+                "type": "LinkedServiceReference"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "parameters": {
+      "SourceName": {
+        "type": "string"
+      },
+      "ThreadCount": {
+        "type": "string",
+        "defaultValue": "6"
+      }
+    }
+  }
+}
